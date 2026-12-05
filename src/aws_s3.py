@@ -3,25 +3,43 @@
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 
 def upload_file_to_s3(
     file_path: str | Path,
     bucket_name: str | None = None,
     object_key: str | None = None,
 ) -> tuple[bool, str]:
-    """Upload one file using boto3's standard AWS credential provider chain."""
-    bucket = bucket_name or os.getenv("CLOUDPULSE_S3_BUCKET")
+    """Upload one file using credentials loaded from the environment."""
+    bucket = bucket_name or os.getenv("AWS_S3_BUCKET")
     if not bucket:
-        return False, "S3 upload skipped: set CLOUDPULSE_S3_BUCKET to enable uploads."
+        return False, "S3 upload skipped: set AWS_S3_BUCKET to enable uploads."
 
     path = Path(file_path)
     if not path.is_file():
         return False, f"S3 upload skipped: file does not exist: {path}"
 
+    access_key_id = os.getenv("AWS_ACCESS_KEY_ID")
+    secret_access_key = os.getenv("AWS_SECRET_ACCESS_KEY")
+    if not access_key_id or not secret_access_key:
+        return (
+            False,
+            "S3 upload skipped: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY "
+            "to enable uploads.",
+        )
+
     try:
         import boto3
 
-        boto3.client("s3").upload_file(str(path), bucket, object_key or path.name)
+        boto3.client(
+            "s3",
+            aws_access_key_id=access_key_id,
+            aws_secret_access_key=secret_access_key,
+            region_name=os.getenv("AWS_DEFAULT_REGION"),
+        ).upload_file(str(path), bucket, object_key or path.name)
         return True, f"Uploaded {path.name} to s3://{bucket}/{object_key or path.name}"
     except ImportError:
         return False, "S3 upload unavailable: install boto3 with 'pip install boto3'."
