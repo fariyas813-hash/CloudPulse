@@ -1,6 +1,7 @@
 """Streamlit dashboard for exploring CloudPulse pipeline and cost results."""
 
 import sys
+import tempfile
 from pathlib import Path
 
 import pandas as pd
@@ -11,6 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.cleaning import clean_data
 from src.cost_analysis import analyze_costs
 from src.ingestion import RAW_DATA_PATH, load_data
 from src.pipeline import run_pipeline
@@ -24,6 +26,7 @@ st.caption("Cloud cost visibility and data pipeline health, in one place.")
 
 with st.sidebar:
     st.header("Controls")
+    uploaded_file = st.file_uploader("Upload custom cloud usage CSV", type=["csv"])
     if st.button("Refresh dashboard", use_container_width=True):
         st.rerun()
     if st.button("Run ETL pipeline", type="primary", use_container_width=True):
@@ -39,20 +42,62 @@ with st.sidebar:
         except Exception as error:
             st.error(f"Pipeline failed: {error}")
 
-if not PROCESSED_DATA_PATH.exists():
-    st.info("No processed data found yet. Select **Run ETL pipeline** to create sample data and populate the dashboard.")
-    st.stop()
-
-try:
-    data = pd.read_csv(PROCESSED_DATA_PATH)
-    if "date" not in data or data.empty:
-        st.error("The processed CSV is empty or does not include a date column. Run the ETL pipeline again.")
+quality = None
+if uploaded_file is not None:
+    try:
+        uploaded_data = pd.read_csv(uploaded_file)
+    except (OSError, ValueError, pd.errors.ParserError) as error:
+        st.error(f"Could not read uploaded CSV: {error}")
         st.stop()
-    data["date"] = pd.to_datetime(data["date"], errors="coerce")
-    data = data.dropna(subset=["date"])
-except (OSError, ValueError, pd.errors.ParserError) as error:
-    st.error(f"Could not load processed data: {error}")
-    st.stop()
+
+    required_upload_columns = {"date", "service_name", "cost_usd", "pipeline_status"}
+    missing_columns = sorted(required_upload_columns - set(uploaded_data.columns))
+    if missing_columns:
+        st.warning(
+            "The uploaded CSV is missing required columns: "
+            f"{', '.join(missing_columns)}."
+        )
+        st.stop()
+
+    quality = check_data_quality(uploaded_data)
+    cleaning_input = uploaded_data.drop(columns=["service"], errors="ignore").rename(
+        columns={"service_name": "service"}
+    )
+    for column, default in {
+        "region": "Unknown",
+        "usage_amount": 0,
+        "pipeline_name": "Uploaded CSV",
+    }.items():
+        if column not in cleaning_input:
+            cleaning_input[column] = default
+
+    try:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            data = clean_data(
+                cleaning_input,
+                Path(temporary_directory) / "cleaned_upload.csv",
+            )
+    except (OSError, ValueError) as error:
+        st.error(f"Could not process uploaded CSV: {error}")
+        st.stop()
+    if data.empty:
+        st.warning("The uploaded CSV contains no rows with valid dates to display.")
+        st.stop()
+else:
+    if not PROCESSED_DATA_PATH.exists():
+        st.info("No processed data found yet. Select **Run ETL pipeline** to create sample data and populate the dashboard.")
+        st.stop()
+
+    try:
+        data = pd.read_csv(PROCESSED_DATA_PATH)
+        if "date" not in data or data.empty:
+            st.error("The processed CSV is empty or does not include a date column. Run the ETL pipeline again.")
+            st.stop()
+        data["date"] = pd.to_datetime(data["date"], errors="coerce")
+        data = data.dropna(subset=["date"])
+    except (OSError, ValueError, pd.errors.ParserError) as error:
+        st.error(f"Could not load processed data: {error}")
+        st.stop()
 
 with st.sidebar:
     services = sorted(data["service"].dropna().astype(str).unique())
@@ -84,11 +129,12 @@ analysis = analyze_costs(filtered_data) if not filtered_data.empty else {
     "recommendations": ["Choose at least one service and pipeline status to view recommendations."],
 }
 
-try:
-    quality_source = load_data(RAW_DATA_PATH) if RAW_DATA_PATH.exists() else data
-    quality = check_data_quality(quality_source)
-except (OSError, ValueError):
-    quality = check_data_quality(data)
+if quality is None:
+    try:
+        quality_source = load_data(RAW_DATA_PATH) if RAW_DATA_PATH.exists() else data
+        quality = check_data_quality(quality_source)
+    except (OSError, ValueError):
+        quality = check_data_quality(data)
 
 status_counts = analysis["pipeline_status_counts"]
 success_count = sum(count for status, count in status_counts.items() if str(status).lower() == "success")
